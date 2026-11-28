@@ -5,10 +5,13 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dto.esquemas import CrearReservaRequest
+from app.events import kafka_outbox
 from app.exception.espacio_exception import EspacioNoEncontradoException
 from app.exception.reserva_exception import (
     ReservaEspacioNoDisponibleException,
     ReservaFechaInvalidaException,
+    ReservaNoAutorizadaException,
+    ReservaNoEncontradaException,
     ReservaSolapamientoException,
 )
 from app.model.modelos import Espacio, EventoOutbox, Reserva
@@ -46,7 +49,11 @@ def payload_reserva(
             "usuario_sub": reserva.usuario_sub,
             "usuarioSub": reserva.usuario_sub,
             "email": reserva.usuario_email or "",
-            "concepto": f"Reserva Espacio {reserva.espacio_id}",
+            # Es el concepto del gasto que ve el residente (comprobante PDF): debe distinguir una reserva de otra.
+            "concepto": (
+                f"Reserva {espacio_nombre} el {reserva.fecha_inicio:%d/%m/%Y} "
+                f"a las {reserva.fecha_inicio:%H:%M}"
+            ),
             "monto": float(reserva.monto_total),
             "monto_total": float(reserva.monto_total),
             "fecha_inicio": reserva.fecha_inicio.isoformat(),
@@ -68,19 +75,16 @@ async def crear(
             "El identificador de usuario no puede estar vacío"
         )
 
-    # Hora local, sin cambios respecto al comportamiento anterior: solo se usa
-    # para validar fecha_inicio/fecha_fin (nunca se guardan ni se devuelven
-    # distinto). El UTC queda acotado a expira_en (ver más abajo), que es lo
-    # único que compara expiracion_worker.py.
-    ahora = datetime.datetime.now()
-    fecha_inicio_cmp = (
-        datos.fecha_inicio.replace(tzinfo=None)
-        if datos.fecha_inicio.tzinfo
-        else datos.fecha_inicio
-    )
-    fecha_fin_cmp = (
-        datos.fecha_fin.replace(tzinfo=None) if datos.fecha_fin.tzinfo else datos.fecha_fin
-    )
+    # Todo se compara en UTC naive (misma base que ahora_utc() y las columnas):
+    # un datetime con zona se convierte a UTC; uno sin zona se asume ya en UTC.
+    def _a_utc_naive(valor: datetime.datetime) -> datetime.datetime:
+        if valor.tzinfo is None:
+            return valor
+        return valor.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+
+    ahora = ahora_utc()
+    fecha_inicio_cmp = _a_utc_naive(datos.fecha_inicio)
+    fecha_fin_cmp = _a_utc_naive(datos.fecha_fin)
 
     if fecha_inicio_cmp < ahora:
         raise ReservaFechaInvalidaException(
@@ -148,6 +152,9 @@ async def crear(
     # `reserva_creada`, para no depender de que el valor de retorno conserve
     # los mismos campos (un mock de test puede sustituirlo por otro objeto).
     evento.carga_util = payload_reserva(reserva, espacio, "reserva_espacio_creada", evt_id)
+    await kafka_outbox.registrar_evento_reserva(
+        sesion, "RESERVA_CREADA", reserva, actor_sub=usuario_sub, espacio=espacio
+    )
     return reserva_creada
 
 async def listar_por_usuario(sesion: AsyncSession, usuario_sub: str) -> list[Reserva]:
@@ -161,10 +168,59 @@ async def listar_todas(sesion: AsyncSession) -> list[Reserva]:
     return await reserva_repository.obtener_todas(sesion)
 
 async def confirmar_pago(sesion: AsyncSession, reserva_id: int) -> Reserva | None:
-    return await reserva_repository.confirmar_pago(sesion, reserva_id)
+    """Pasa la reserva a 'activa' si estaba pendiente; solo esa transición genera evento."""
+    reserva = await reserva_repository.obtener_por_id(sesion, reserva_id)
+    if not reserva or reserva.estado != "pendiente_pago":
+        return reserva
+    reserva = await reserva_repository.confirmar_pago(sesion, reserva_id)
+    await kafka_outbox.registrar_evento_reserva(
+        sesion, "RESERVA_CONFIRMADA", reserva, estado_anterior="pendiente_pago"
+    )
+    return reserva
 
-async def cancelar_por_id(sesion: AsyncSession, reserva_id: int) -> Reserva | None:
-    return await reserva_repository.cancelar_por_id(sesion, reserva_id)
+async def cancelar_por_id(
+    sesion: AsyncSession,
+    reserva_id: int,
+    actor_sub: str | None = None,
+    privilegiado: bool = False,
+) -> Reserva | None:
+    """Cancela si estaba activa o pendiente; una reserva ya cerrada no genera evento.
+
+    Si cancela un admin/conserje una reserva ajena, el dueño recibe una alerta.
+    """
+    reserva = await reserva_repository.obtener_por_id(sesion, reserva_id)
+    if not reserva or reserva.estado not in ("activa", "pendiente_pago"):
+        return reserva
+    estado_anterior = reserva.estado
+    reserva = await reserva_repository.cancelar_por_id(sesion, reserva_id)
+    evento = await kafka_outbox.registrar_evento_reserva(
+        sesion, "RESERVA_CANCELADA", reserva, actor_sub=actor_sub, estado_anterior=estado_anterior
+    )
+    if privilegiado and actor_sub and actor_sub != reserva.usuario_sub:
+        espacio = await sesion.get(Espacio, reserva.espacio_id)
+        kafka_outbox.registrar_alerta(
+            sesion,
+            "RESERVA_CANCELADA_POR_ADMIN",
+            "advertencia",
+            reserva,
+            evento.condominio_id,
+            f"Tu reserva #{reserva.id} en {espacio.nombre} fue cancelada por la administración.",
+            origen_event_id=evento.event_id,
+        )
+    return reserva
+
+async def cancelar_con_dueno(
+    sesion: AsyncSession, reserva_id: int, usuario_sub: str, privilegiado: bool
+) -> Reserva:
+    """Cancela validando existencia y dueño (admin/conserje cancelan cualquiera)."""
+    reserva = await reserva_repository.obtener_por_id(sesion, reserva_id)
+    if not reserva:
+        raise ReservaNoEncontradaException(reserva_id)
+    if not privilegiado and reserva.usuario_sub != usuario_sub:
+        raise ReservaNoAutorizadaException(reserva_id)
+    return await cancelar_por_id(
+        sesion, reserva_id, actor_sub=usuario_sub, privilegiado=privilegiado
+    ) or reserva
 
 async def compensar_por_gasto_fallido(
     sesion: AsyncSession,
@@ -173,10 +229,15 @@ async def compensar_por_gasto_fallido(
     fecha_inicio: datetime.datetime | None = None,
     reserva_id: int | None = None,
 ) -> Reserva | None:
+    # Cancelación por la saga (gasto fallido): sin actor humano.
     if reserva_id:
-        return await reserva_repository.cancelar_por_id(sesion, reserva_id)
+        return await cancelar_por_id(sesion, reserva_id)
     if usuario_sub and espacio_id and fecha_inicio:
-        return await reserva_repository.cancelar_por_evento(
+        reserva = await reserva_repository.cancelar_por_evento(
             sesion, usuario_sub, espacio_id, fecha_inicio
         )
+        # cancelar_por_evento solo devuelve la reserva si la canceló recién.
+        if reserva:
+            await kafka_outbox.registrar_evento_reserva(sesion, "RESERVA_CANCELADA", reserva)
+        return reserva
     return None

@@ -31,10 +31,11 @@ def mock_reserva_repo():
         m.crear = AsyncMock()
         m.cancelar_por_id = AsyncMock()
         m.confirmar_pago = AsyncMock()
+        m.obtener_por_id = AsyncMock()
         yield m
 
 async def test_crear_reserva_exitosa(mock_sesion, mock_espacio_repo, mock_reserva_repo):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -42,7 +43,9 @@ async def test_crear_reserva_exitosa(mock_sesion, mock_espacio_repo, mock_reserv
     )
     usuario_sub = "user-123"
 
-    mock_espacio_repo.obtener_por_id.return_value = Espacio(id=1, estado="activo", tarifa_hora=10000.0)
+    mock_espacio_repo.obtener_por_id.return_value = Espacio(
+        id=1, condominio_id=1, estado="activo", tarifa_hora=10000.0
+    )
     mock_reserva_repo.existe_solapamiento.return_value = False
     mock_reserva_repo.crear.return_value = Reserva(id=42, estado="pendiente_pago", monto_total=20000.0)
 
@@ -53,7 +56,7 @@ async def test_crear_reserva_exitosa(mock_sesion, mock_espacio_repo, mock_reserv
     assert reserva.monto_total == 20000.0
 
 async def test_crear_reserva_solapamiento(mock_sesion, mock_espacio_repo, mock_reserva_repo):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -66,7 +69,7 @@ async def test_crear_reserva_solapamiento(mock_sesion, mock_espacio_repo, mock_r
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_crear_reserva_fecha_fin_antes(mock_sesion):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=3),
@@ -77,7 +80,7 @@ async def test_crear_reserva_fecha_fin_antes(mock_sesion):
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_crear_reserva_fecha_en_el_pasado(mock_sesion):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now - datetime.timedelta(hours=2),
@@ -88,7 +91,7 @@ async def test_crear_reserva_fecha_en_el_pasado(mock_sesion):
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_crear_reserva_duracion_excesiva(mock_sesion):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -99,7 +102,7 @@ async def test_crear_reserva_duracion_excesiva(mock_sesion):
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_crear_reserva_usuario_sub_vacio(mock_sesion):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -114,7 +117,7 @@ async def test_listar_reservas_usuario_sub_vacio(mock_sesion):
         await reserva_service.listar_por_usuario(mock_sesion, "   ")
 
 async def test_crear_reserva_espacio_no_encontrado(mock_sesion, mock_espacio_repo):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=999,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -126,7 +129,7 @@ async def test_crear_reserva_espacio_no_encontrado(mock_sesion, mock_espacio_rep
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_crear_reserva_espacio_inactivo(mock_sesion, mock_espacio_repo):
-    now = datetime.datetime.now()
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
     datos = CrearReservaRequest(
         espacio_id=1,
         fecha_inicio=now + datetime.timedelta(hours=1),
@@ -138,9 +141,31 @@ async def test_crear_reserva_espacio_inactivo(mock_sesion, mock_espacio_repo):
         await reserva_service.crear(mock_sesion, datos, "user-123")
 
 async def test_compensar_por_gasto_fallido_con_id(mock_sesion, mock_reserva_repo):
-    mock_reserva_repo.cancelar_por_id.return_value = Reserva(id=5, estado="cancelada")
+    mock_sesion.get = AsyncMock(return_value=Espacio(id=1, condominio_id=1))
+    reserva = Reserva(id=5, espacio_id=1, estado="activa")
+    mock_reserva_repo.obtener_por_id.return_value = reserva
+
+    async def _cancelar(sesion, reserva_id):
+        reserva.estado = "cancelada"
+        return reserva
+
+    mock_reserva_repo.cancelar_por_id.side_effect = _cancelar
 
     resultado = await reserva_service.compensar_por_gasto_fallido(mock_sesion, reserva_id=5)
     assert resultado is not None
     assert resultado.estado == "cancelada"
     mock_reserva_repo.cancelar_por_id.assert_awaited_once_with(mock_sesion, 5)
+
+
+@pytest.mark.asyncio
+async def test_crear_reserva_hora_con_zona_se_compara_en_utc(mock_sesion):
+    """10:00 UTC de hace 1 h es pasado aunque su hora 'de pared' parezca futura en otra zona."""
+    ahora = datetime.datetime.now(datetime.timezone.utc)
+    chile = datetime.timezone(datetime.timedelta(hours=-3))
+    datos = CrearReservaRequest(
+        espacio_id=1,
+        fecha_inicio=(ahora - datetime.timedelta(hours=1)).astimezone(chile),
+        fecha_fin=(ahora + datetime.timedelta(hours=1)).astimezone(chile),
+    )
+    with pytest.raises(ReservaFechaInvalidaException, match="pasado"):
+        await reserva_service.crear(mock_sesion, datos, usuario_sub="u1")

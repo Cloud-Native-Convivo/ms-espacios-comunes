@@ -414,21 +414,35 @@ async def test_ticket_duplicado_no_ejecuta_ni_modifica_el_job(
 
 
 @pytest.mark.asyncio
-async def test_integrity_error_al_reclamar_el_ticket_se_trata_como_duplicado(fabrica):
+async def test_integrity_error_sin_job_existente_se_propaga(fabrica):
     crear = AsyncMock()
 
     async with fabrica() as sesion:
         with (
             patch(
                 "app.events.comandos_consumer.job_repository.guardar_job",
-                new=AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("PK"))),
+                new=AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("NOT NULL"))),
             ),
             patch("app.events.comandos_consumer.reserva_service.crear", new=crear),
+            pytest.raises(IntegrityError),
         ):
             await procesar_comando_mutacion(sesion, _comando("t-race", "CREAR_RESERVA"))
 
     crear.assert_not_awaited()
     assert await _job(fabrica, "t-race") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ticket_id", [None, "", "   ", 123])
+async def test_ticket_id_ausente_o_en_blanco_se_descarta_sin_ejecutar(fabrica, ticket_id):
+    crear = AsyncMock()
+
+    with patch("app.events.comandos_consumer.reserva_service.crear", new=crear):
+        await _procesar(fabrica, _comando(ticket_id, "CREAR_RESERVA"))
+
+    crear.assert_not_awaited()
+    async with fabrica() as sesion:
+        assert (await sesion.execute(select(SolicitudJob))).first() is None
 
 
 @pytest.mark.asyncio

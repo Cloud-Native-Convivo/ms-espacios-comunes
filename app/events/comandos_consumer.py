@@ -139,6 +139,13 @@ def _describir_error(exc: Exception) -> dict:
 
 async def procesar_comando_mutacion(sesion, comando: dict):
     ticket_id = comando.get("ticket_id")
+    if not isinstance(ticket_id, str) or not ticket_id.strip():
+        logger.warning(
+            "Comando sin ticket_id valido (descartado): modulo=%s accion=%s",
+            comando.get("modulo"),
+            comando.get("accion"),
+        )
+        return
 
     job = SolicitudJob(
         ticket_id=ticket_id,
@@ -157,6 +164,9 @@ async def procesar_comando_mutacion(sesion, comando: dict):
         await sesion.commit()
     except IntegrityError:
         await sesion.rollback()
+        # Solo es duplicado si el job ya existe; otra falla de integridad se propaga.
+        if not await job_repository.obtener_por_ticket_id(sesion, ticket_id):
+            raise
         logger.info("Comando [%s] ya procesado, se ignora el duplicado", ticket_id)
         return
 

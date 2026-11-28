@@ -6,7 +6,6 @@ from httpx import ASGITransport, AsyncClient
 from app.main import app
 from app.model.solicitud_job import SolicitudJob
 
-
 HEADERS = {"x-usuario-sub": "user-1"}
 
 
@@ -74,6 +73,7 @@ async def test_consultar_job_pasa_usuario_a_la_consulta(cliente):
 async def test_repositorio_filtra_por_dueno_y_excluye_null():
     from sqlalchemy import select
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
     from app.model.modelos import Base
     from app.repository import job_repository
 

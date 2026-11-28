@@ -4,6 +4,7 @@ import logging
 
 import aio_pika
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from tenacity import before_sleep_log, retry, wait_fixed
 
 from app.config.database import fabrica_sesiones
@@ -138,23 +139,36 @@ def _describir_error(exc: Exception) -> dict:
 
 async def procesar_comando_mutacion(sesion, comando: dict):
     ticket_id = comando.get("ticket_id")
-
-    job = await job_repository.obtener_por_ticket_id(sesion, ticket_id)
-    if not job:
-        job = SolicitudJob(
-            ticket_id=ticket_id,
-            modulo=comando.get("modulo", "ESPACIOS"),
-            accion=comando.get("accion", ""),
-            usuario_id=comando.get("usuario_id", ""),
-            estado="PROCESANDO",
+    if not isinstance(ticket_id, str) or not ticket_id.strip():
+        logger.warning(
+            "Comando sin ticket_id valido (descartado): modulo=%s accion=%s",
+            comando.get("modulo"),
+            comando.get("accion"),
         )
+        return
+
+    job = SolicitudJob(
+        ticket_id=ticket_id,
+        modulo=comando.get("modulo", "ESPACIOS"),
+        accion=comando.get("accion", ""),
+        usuario_id=comando.get("usuario_id", ""),
+        estado="PROCESANDO",
+    )
+    # Crear el job es reclamar el ticket: la PK rechaza el duplicado, sea un
+    # reenvio o una entrega concurrente. Se confirma antes de ejecutar la accion:
+    # si la accion falla, su rollback no puede llevarse el job y el estado
+    # FALLIDO siempre se guarda.
+    # Aceptado: un job que quedo PROCESANDO por una caida no se reintenta (requeue=False).
+    try:
         await job_repository.guardar_job(sesion, job)
-    else:
-        job.estado = "PROCESANDO"
-        await sesion.flush()
-    # El job se confirma antes de ejecutar la accion: si la accion falla, su
-    # rollback no puede llevarse el job y el estado FALLIDO siempre se guarda.
-    await sesion.commit()
+        await sesion.commit()
+    except IntegrityError:
+        await sesion.rollback()
+        # Solo es duplicado si el job ya existe; otra falla de integridad se propaga.
+        if not await job_repository.obtener_por_ticket_id(sesion, ticket_id):
+            raise
+        logger.info("Comando [%s] ya procesado, se ignora el duplicado", ticket_id)
+        return
 
     try:
         resultado = await _ejecutar_accion(sesion, comando)

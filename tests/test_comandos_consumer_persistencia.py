@@ -8,11 +8,13 @@ lee despues desde una sesion nueva, como lo hace GET /jobs/{ticket}.
 
 import datetime
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -367,3 +369,100 @@ async def test_crear_espacio_sin_condominio_en_el_comando_usa_el_del_payload(fab
     async with fabrica() as sesion:
         espacio = (await sesion.execute(select(Espacio))).scalar_one()
     assert espacio.condominio_id == OTRO_CONDOMINIO
+
+
+# --- Idempotencia: un ticket ya registrado no vuelve a ejecutar la accion ---
+
+
+async def _sembrar_job(fabrica, ticket_id, estado, resultado=None, error=None):
+    async with fabrica() as sesion:
+        sesion.add(
+            SolicitudJob(
+                ticket_id=ticket_id,
+                modulo="ESPACIOS",
+                accion="CREAR_RESERVA",
+                usuario_id="admin-1",
+                estado=estado,
+                resultado=resultado,
+                error=error,
+            )
+        )
+        await sesion.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("estado", "resultado", "error"),
+    [
+        ("COMPLETADO", '{"id": 7}', None),
+        ("PROCESANDO", None, None),
+        ("FALLIDO", None, '{"codigo": "ERROR_INTERNO"}'),
+    ],
+)
+async def test_ticket_duplicado_no_ejecuta_ni_modifica_el_job(
+    fabrica, estado, resultado, error
+):
+    await _sembrar_job(fabrica, "t-dup", estado, resultado, error)
+    crear = AsyncMock()
+
+    with patch("app.events.comandos_consumer.reserva_service.crear", new=crear):
+        await _procesar(fabrica, _comando("t-dup", "CREAR_RESERVA"))
+
+    crear.assert_not_awaited()
+    job = await _job(fabrica, "t-dup")
+    assert (job.estado, job.resultado, job.error) == (estado, resultado, error)
+
+
+@pytest.mark.asyncio
+async def test_integrity_error_sin_job_existente_se_propaga(fabrica):
+    crear = AsyncMock()
+
+    async with fabrica() as sesion:
+        with (
+            patch(
+                "app.events.comandos_consumer.job_repository.guardar_job",
+                new=AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("NOT NULL"))),
+            ),
+            patch("app.events.comandos_consumer.reserva_service.crear", new=crear),
+            pytest.raises(IntegrityError),
+        ):
+            await procesar_comando_mutacion(sesion, _comando("t-race", "CREAR_RESERVA"))
+
+    crear.assert_not_awaited()
+    assert await _job(fabrica, "t-race") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ticket_id", [None, "", "   ", 123])
+async def test_ticket_id_ausente_o_en_blanco_se_descarta_sin_ejecutar(fabrica, ticket_id):
+    crear = AsyncMock()
+
+    with patch("app.events.comandos_consumer.reserva_service.crear", new=crear):
+        await _procesar(fabrica, _comando(ticket_id, "CREAR_RESERVA"))
+
+    crear.assert_not_awaited()
+    async with fabrica() as sesion:
+        assert (await sesion.execute(select(SolicitudJob))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_primera_entrega_ejecuta_la_accion_una_sola_vez(fabrica):
+    crear = AsyncMock(return_value=SimpleNamespace(id=5, estado="pendiente_pago"))
+    comando = _comando(
+        "t-una-vez",
+        "CREAR_RESERVA",
+        {
+            "espacio_id": 1,
+            "fecha_inicio": "2026-10-15T18:00:00Z",
+            "fecha_fin": "2026-10-15T20:00:00Z",
+        },
+    )
+
+    with patch("app.events.comandos_consumer.reserva_service.crear", new=crear):
+        await _procesar(fabrica, comando)
+        await _procesar(fabrica, comando)
+
+    crear.assert_awaited_once()
+    job = await _job(fabrica, "t-una-vez")
+    assert job.estado == "COMPLETADO"
+    assert json.loads(job.resultado)["id"] == 5

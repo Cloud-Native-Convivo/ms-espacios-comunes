@@ -1,3 +1,4 @@
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.model.solicitud_job import SolicitudJob
@@ -13,6 +14,19 @@ async def obtener_por_ticket_id(
     sesion: AsyncSession, ticket_id: str
 ) -> SolicitudJob | None:
     return await sesion.get(SolicitudJob, ticket_id)
+
+
+async def obtener_por_ticket_y_usuario(
+    sesion: AsyncSession, ticket_id: str, usuario_id: str
+) -> SolicitudJob | None:
+    # usuario_id NULL nunca iguala: filas legacy sin dueño no son legibles.
+    resultado = await sesion.execute(
+        select(SolicitudJob).where(
+            SolicitudJob.ticket_id == ticket_id,
+            SolicitudJob.usuario_id == usuario_id,
+        )
+    )
+    return resultado.scalar_one_or_none()
 
 
 async def actualizar_estado_job(

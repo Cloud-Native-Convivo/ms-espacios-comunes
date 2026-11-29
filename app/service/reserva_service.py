@@ -25,7 +25,7 @@ def payload_reserva(
     tipo: str,
     event_id: str,
 ) -> str:
-    """Payload común a reserva_espacio_creada / reserva_confirmada / reserva_expirada.
+    """Payload común a reserva_espacio_creada / reserva_confirmada / reserva_expirada / reserva_cancelada.
 
     Mantiene snake_case y camelCase (ms-gastos-comunes acepta ambos via
     @JsonAlias) y conserva todos los campos que ya existían, para no romper
@@ -183,10 +183,14 @@ async def cancelar_por_id(
     reserva_id: int,
     actor_sub: str | None = None,
     privilegiado: bool = False,
+    anula_cobro: bool = True,
 ) -> Reserva | None:
     """Cancela si estaba activa o pendiente; una reserva ya cerrada no genera evento.
 
     Si cancela un admin/conserje una reserva ajena, el dueño recibe una alerta.
+    Con `anula_cobro` registra `reserva_cancelada` en el outbox de RabbitMQ (misma
+    transacción) para que ms-gastos-comunes anule el cobro; la compensación por
+    gasto fallido lo desactiva porque ese cobro no existe.
     """
     reserva = await reserva_repository.obtener_por_id(sesion, reserva_id)
     if not reserva or reserva.estado not in ("activa", "pendiente_pago"):
@@ -196,8 +200,15 @@ async def cancelar_por_id(
     evento = await kafka_outbox.registrar_evento_reserva(
         sesion, "RESERVA_CANCELADA", reserva, actor_sub=actor_sub, estado_anterior=estado_anterior
     )
+    espacio = await sesion.get(Espacio, reserva.espacio_id)
+    if anula_cobro:
+        sesion.add(EventoOutbox(
+            tipo_evento="reserva_cancelada",
+            carga_util=payload_reserva(
+                reserva, espacio, "reserva_cancelada", f"reserva-{reserva.id}-cancelada"
+            ),
+        ))
     if privilegiado and actor_sub and actor_sub != reserva.usuario_sub:
-        espacio = await sesion.get(Espacio, reserva.espacio_id)
         kafka_outbox.registrar_alerta(
             sesion,
             "RESERVA_CANCELADA_POR_ADMIN",
@@ -231,7 +242,7 @@ async def compensar_por_gasto_fallido(
 ) -> Reserva | None:
     # Cancelación por la saga (gasto fallido): sin actor humano.
     if reserva_id:
-        return await cancelar_por_id(sesion, reserva_id)
+        return await cancelar_por_id(sesion, reserva_id, anula_cobro=False)
     if usuario_sub and espacio_id and fecha_inicio:
         reserva = await reserva_repository.cancelar_por_evento(
             sesion, usuario_sub, espacio_id, fecha_inicio

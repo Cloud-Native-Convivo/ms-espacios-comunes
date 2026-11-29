@@ -96,8 +96,11 @@ async def test_error_operacional_no_se_propaga(procesar, funcion_servicio):
         patch.object(consumer, "fabrica_sesiones", _fabrica_con(sesion)),
         patch.object(consumer.reserva_service, funcion_servicio, AsyncMock(side_effect=RuntimeError("db"))),
     ):
-        await procesar(_mensaje({"reserva_id": 1}))
+        mensaje = _mensaje({"reserva_id": 1})
+        await procesar(mensaje)
     sesion.commit.assert_not_awaited()
+    # requeue=False: el fallo va a la DLQ en vez de reencolarse sin limite.
+    mensaje.process.assert_called_once_with(requeue=False)
 
 
 async def test_consumidor_declara_colas_con_bind_y_cierra_al_cancelar():

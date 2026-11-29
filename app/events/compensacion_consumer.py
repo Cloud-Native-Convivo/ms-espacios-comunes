@@ -32,7 +32,7 @@ async def procesar_compensacion(mensaje: aio_pika.IncomingMessage):
         return
 
     try:
-        async with mensaje.process(requeue=True):
+        async with mensaje.process(requeue=False):
             async with fabrica_sesiones() as sesion:
                 reserva = await reserva_service.compensar_por_gasto_fallido(
                     sesion,
@@ -53,7 +53,7 @@ async def procesar_compensacion(mensaje: aio_pika.IncomingMessage):
                     )
     except Exception as error_proc:
         logger.exception(
-            "Error operacional procesando mensaje de compensación (reencolado): %s",
+            "Error operacional procesando mensaje de compensación (desviado a DLQ): %s",
             error_proc,
         )
 
@@ -70,7 +70,7 @@ async def procesar_pago(mensaje: aio_pika.IncomingMessage):
         return
 
     try:
-        async with mensaje.process(requeue=True):
+        async with mensaje.process(requeue=False):
             async with fabrica_sesiones() as sesion:
                 reserva = await reserva_service.confirmar_pago(sesion, datos.reserva_id)
                 if reserva is None:
@@ -96,7 +96,7 @@ async def procesar_pago(mensaje: aio_pika.IncomingMessage):
                     )
     except Exception as error_proc:
         logger.exception(
-            "Error operacional procesando confirmación de pago (reencolado): %s",
+            "Error operacional procesando confirmación de pago (desviado a DLQ): %s",
             error_proc,
         )
 

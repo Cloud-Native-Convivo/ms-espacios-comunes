@@ -46,9 +46,9 @@ aiokafka==0.15.0 \
     --hash=sha256:e726472daef51682b8e2045aab3cdcd68e4a0569492ddae91b162c39bbbb6682 \
     --hash=sha256:f208274b4e4e852bad1763fd3c62884673021513f080b736a01c119d4792c63a
     # via ms-espacios-comunes (pyproject.toml)
-aiormq==7.2.5 \
-    --hash=sha256:250dc99381c004e0b9c3a58a38b0fc04564339aa1e05740fcf3a9578fe810fc2 \
-    --hash=sha256:c408686d190d10788ca132899c5ede6b123541bee2ce54ea7167404fac11d779
+aiormq==7.2.6 \
+    --hash=sha256:ac30c21f773545f93b412a7bc7f958cec06690c136513ab29244bf5c1959da66 \
+    --hash=sha256:f3131d6e42bc3c2fb871242cab42a38f15d387ec04993ffbbf594baf5515bb8b
     # via aio-pika
 aiosqlite==0.22.1 \
     --hash=sha256:043e0bd78d32888c0a9ca90fc788b38796843360c855a7262a532813133a0650 \

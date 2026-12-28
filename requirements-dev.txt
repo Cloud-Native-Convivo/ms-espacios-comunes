@@ -4,9 +4,9 @@
 #
 #    pip-compile --allow-unsafe --build-deps-for=wheel --extra=dev --generate-hashes --no-emit-index-url --output-file=requirements-dev.txt --strip-extras pyproject.toml
 #
-aio-pika==10.2.6 \
-    --hash=sha256:195ff60e9c5ae69b2141db06d9958fb61d59029a7001d377160fe4f222a8d6a1 \
-    --hash=sha256:eed58d0cb75e2e5c0915086fa8cad6e1f7402d9d57f6b018f903dab6bc1d4d86
+aio-pika==10.2.7 \
+    --hash=sha256:027bb75e9be4938f06e318cca4dee6868b34039f49250de245585364b23d42c3 \
+    --hash=sha256:440ddd5081d62f1d4c8ad737226a158dc2794fdb2de712dd261cf07e2cc7f66c
     # via ms-espacios-comunes (pyproject.toml)
 aiokafka==0.15.0 \
     --hash=sha256:08fe870205ce05b5198c05e38a7617e9fe9bf9cb04a2eb67c4defdfcee212277 \
